@@ -1,0 +1,36 @@
+{
+  "name": "aivo-copilot",
+  "version": "0.1.0",
+  "description": "An aivo plugin that runs GitHub Copilot CLI on aivo-managed keys, models and endpoints (BYOK).",
+  "license": "MIT",
+  "author": "yuanchuan",
+  "homepage": "https://github.com/yuanchuan/aivo-copilot",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yuanchuan/aivo-copilot.git"
+  },
+  "keywords": [
+    "aivo",
+    "copilot",
+    "github-copilot",
+    "coding-agent",
+    "cli",
+    "byok"
+  ],
+  "bin": {
+    "aivo-copilot": "bin/aivo-copilot"
+  },
+  "files": [
+    "bin/aivo-copilot",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check bin/aivo-copilot",
+    "manifest": "node bin/aivo-copilot --aivo-manifest"
+  }
+}

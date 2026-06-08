@@ -1,0 +1,734 @@
+#!/usr/bin/env node
+// aivo-copilot — an aivo plugin that runs GitHub Copilot CLI on aivo-managed keys.
+//
+// Invoked as `aivo-copilot <args>` when the user types `aivo copilot …`. We declare
+// `type: coding-agent` + the `endpoint` capability; aivo serves the active key
+// through a loopback gateway and hands us, in the environment:
+//   - AIVO_ENDPOINT_URL + AIVO_ENDPOINT_TOKEN — an OpenAI-compatible proxy that
+//     translates protocols upstream and counts our tokens into aivo's stats;
+//   - AIVO_KEY_MODEL — the model aivo resolved, if any;
+//   - AIVO_MODEL_CONTEXT_WINDOW / AIVO_MODEL_MAX_OUTPUT_TOKENS — that model's real
+//     limits, when aivo knows them.
+// Copilot's "BYOK" mode is driven entirely by env vars, so we map aivo's handoff
+// onto COPILOT_PROVIDER_* and launch `copilot` — no config file, no raw secret.
+// aivo owns key + model selection and strips -k/-m before us.
+
+'use strict';
+
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const VERSION = '0.2.0';
+const HOMEPAGE = 'https://github.com/yuanchuan/aivo-copilot';
+
+// Override for the wrapped binary (tests / non-PATH installs); else found on PATH.
+const COPILOT_BIN_ENV = 'COPILOT_BIN';
+
+// aivo's endpoint is an OpenAI-compatible `/v1` gateway, so the BYOK provider type is
+// always "openai" and the default wire API is chat-completions. The endpoint bridges
+// protocols: for OpenAI/Copilot keys it transparently escalates a chat request to
+// upstream `/v1/responses` when the model needs it (gpt-5.x reasoning + tools), so
+// completions works even there. Set COPILOT_PROVIDER_WIRE_API=responses only to make
+// copilot itself emit the Responses API inbound.
+const PROVIDER_TYPE = 'openai';
+const DEFAULT_WIRE_API = 'completions';
+
+// copilot needs explicit token budgets for a model it doesn't recognize (aivo's
+// labels usually aren't in its catalog). aivo hands us the real limits when it knows
+// them (AIVO_MODEL_*); these defaults are the fallback for when it doesn't, aimed at
+// a typical coding model. A COPILOT_PROVIDER_MAX_* var you export wins over both.
+const DEFAULT_MAX_PROMPT_TOKENS = 128000;
+const DEFAULT_MAX_OUTPUT_TOKENS = 16000;
+
+// copilot writes its own event log, which aivo's readers don't parse, so we declare
+// `transcripts: { format: "native" }` and emit a SharePayload on demand (see below).
+const SHARE_SCHEMA_VERSION = '1';
+const SHARE_SOURCE_CLI = 'copilot';
+
+const isWindows = process.platform === 'win32';
+
+// --- errors -------------------------------------------------------------------
+
+// Recoverable, user-facing error: caught at the top level for a clean message.
+class UserError extends Error {}
+
+function die(msg, code = 1) {
+  process.stderr.write(`aivo-copilot: ${msg}\n`);
+  process.exit(code);
+}
+
+// --- text / env helpers -------------------------------------------------------
+
+// Strip SGR escape sequences (ESC [ … m) so we can read aivo's version output.
+function stripAnsi(s) {
+  return String(s).replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+// An env var, trimmed, treated as absent when empty.
+function nonemptyEnv(env, name) {
+  const v = env[name];
+  if (v == null) return undefined;
+  const t = String(v).trim();
+  return t === '' ? undefined : t;
+}
+
+// An env var as a positive integer, or undefined (malformed → "aivo doesn't know").
+function positiveIntEnv(env, name) {
+  const v = nonemptyEnv(env, name);
+  if (v == null) return undefined;
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+// --- platform / path helpers --------------------------------------------------
+
+function findOnPath(bin, env) {
+  const e = env || process.env;
+  const exts = isWindows ? (e.PATHEXT || '.EXE;.CMD;.BAT').split(';') : [''];
+  for (const dir of (e.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, bin + ext);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function resolveCopilotBin(env) {
+  const e = env || process.env;
+  return nonemptyEnv(e, COPILOT_BIN_ENV) || findOnPath('copilot', e);
+}
+
+// --- connection + BYOK env (pure) ---------------------------------------------
+
+// aivo's endpoint handoff: the loopback gateway base URL + a per-launch bearer (the
+// upstream secret never leaves aivo), the resolved model, and that model's real
+// limits — limits set only when aivo knows them.
+function resolveConnection(env) {
+  const e = env || process.env;
+  const baseUrl = nonemptyEnv(e, 'AIVO_ENDPOINT_URL');
+  const token = nonemptyEnv(e, 'AIVO_ENDPOINT_TOKEN');
+  if (!baseUrl || !token) {
+    throw new UserError(
+      "aivo didn't provide an endpoint. Launch via `aivo copilot` on a recent aivo, " +
+        'and grant the endpoint capability (`aivo plugins install … --trust`). ' +
+        "OAuth keys can't be bridged — pick a servable key with `aivo keys use <id>`.",
+    );
+  }
+  return {
+    baseUrl,
+    token,
+    model: nonemptyEnv(e, 'AIVO_KEY_MODEL'),
+    contextWindow: positiveIntEnv(e, 'AIVO_MODEL_CONTEXT_WINDOW'),
+    maxOutputTokens: positiveIntEnv(e, 'AIVO_MODEL_MAX_OUTPUT_TOKENS'),
+  };
+}
+
+// copilot's MAX_PROMPT_TOKENS is a *prompt* budget, while AIVO_MODEL_CONTEXT_WINDOW
+// is the whole window shared by prompt and reply. So we reserve the output budget out
+// of the window, capped at half so a small-window model still keeps a usable prompt.
+function promptBudgetFromWindow(contextWindow, maxOutputTokens) {
+  return contextWindow - Math.min(maxOutputTokens, Math.floor(contextWindow / 2));
+}
+
+// Map aivo's endpoint handoff onto copilot's BYOK env vars, returning a fresh child
+// environment. The core handoff (base URL, bearer, model) always wins; provider type
+// and wire API default but honor a value the user already exported.
+function buildChildEnv(baseEnv, conn) {
+  const env = { ...baseEnv };
+  // Bearer takes precedence in copilot; we also set the API key so the OpenAI client
+  // always has a credential to attach.
+  env.COPILOT_PROVIDER_BASE_URL = conn.baseUrl;
+  env.COPILOT_PROVIDER_BEARER_TOKEN = conn.token;
+  env.COPILOT_PROVIDER_API_KEY = conn.token;
+  if (!nonemptyEnv(baseEnv, 'COPILOT_PROVIDER_TYPE')) {
+    env.COPILOT_PROVIDER_TYPE = PROVIDER_TYPE;
+  }
+  if (!nonemptyEnv(baseEnv, 'COPILOT_PROVIDER_WIRE_API')) {
+    env.COPILOT_PROVIDER_WIRE_API = DEFAULT_WIRE_API;
+  }
+  // Per budget: a value the user exported wins, then aivo's real limit (AIVO_MODEL_*),
+  // then the conservative default.
+  const maxOutput =
+    positiveIntEnv(baseEnv, 'COPILOT_PROVIDER_MAX_OUTPUT_TOKENS') ||
+    conn.maxOutputTokens ||
+    DEFAULT_MAX_OUTPUT_TOKENS;
+  if (!nonemptyEnv(baseEnv, 'COPILOT_PROVIDER_MAX_OUTPUT_TOKENS')) {
+    env.COPILOT_PROVIDER_MAX_OUTPUT_TOKENS = String(maxOutput);
+  }
+  if (!nonemptyEnv(baseEnv, 'COPILOT_PROVIDER_MAX_PROMPT_TOKENS')) {
+    env.COPILOT_PROVIDER_MAX_PROMPT_TOKENS = String(
+      conn.contextWindow
+        ? promptBudgetFromWindow(conn.contextWindow, maxOutput)
+        : DEFAULT_MAX_PROMPT_TOKENS,
+    );
+  }
+  // COPILOT_MODEL sets both the model ID and the wire model — the model aivo resolved.
+  if (conn.model) env.COPILOT_MODEL = conn.model;
+  return env;
+}
+
+// --- subprocess ---------------------------------------------------------------
+
+// Run a command capturing stdout/stderr as UTF-8, with NO_COLOR so version output
+// reads without ANSI noise.
+function runCapture(bin, args, env) {
+  const result = spawnSync(bin, args, {
+    encoding: 'utf8',
+    env: { ...(env || process.env), NO_COLOR: '1' },
+  });
+  return { stdout: result.stdout || '', stderr: result.stderr || '', error: result.error };
+}
+
+// Launch copilot with our BYOK env, inheriting stdio, and exit with its code. The run
+// stays shareable via on-demand `--aivo-export-transcript`; we write nothing here.
+function launchCopilot(copilotBin, passthrough, childEnv) {
+  const result = spawnSync(copilotBin, passthrough, { stdio: 'inherit', env: childEnv });
+  if (result.error) {
+    if (result.error.code === 'ENOENT') {
+      throw new UserError(
+        '`copilot` not found. Install it with:\n  npm install -g @github/copilot\n' +
+          '(or run: aivo copilot install)',
+      );
+    }
+    throw new UserError(`failed to launch copilot: ${result.error.message}`);
+  }
+  if (typeof result.status === 'number') process.exit(result.status);
+  process.exit(result.signal ? 1 : 0);
+}
+
+// --- aivo share: copilot session → native SharePayload ------------------------
+//
+// copilot stores a run at `<copilot-home>/session-state/<id>/{events.jsonl,
+// workspace.yaml}`, in an event format aivo's readers can't parse. So we declare
+// `transcripts: { format: "native" }`, and `aivo share <run>` invokes us as
+// `aivo-copilot --aivo-export-transcript --cwd <cwd> --ts <ts>`. We locate the
+// session for that run (by cwd + closest start time) and transcode its events into
+// aivo's portable SharePayload schema — full fidelity (user/assistant text, assistant
+// reasoning, tool calls/results) — printing one JSON object to stdout. aivo re-runs
+// redaction and overrides the model from the logged run, so model/timestamps may be
+// approximate.
+
+// copilot's state root — honors COPILOT_HOME, exactly like copilot itself.
+function copilotHome(env) {
+  return nonemptyEnv(env || process.env, 'COPILOT_HOME') || path.join(os.homedir(), '.copilot');
+}
+
+// Resolve a path through symlinks before matching cwd: aivo matches sessions by
+// *canonical* cwd (e.g. /tmp → /private/tmp on macOS).
+function canonicalPath(p) {
+  if (!p) return p;
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+// Minimal scalar reader for copilot's workspace.yaml (flat `key: value` lines).
+function parseWorkspace(text) {
+  const out = {};
+  for (const line of String(text).split('\n')) {
+    const m = line.match(/^([A-Za-z0-9_]+):\s*(.*)$/);
+    if (m) out[m[1]] = m[2].trim();
+  }
+  return out;
+}
+
+// Decode copilot's events.jsonl into event objects, skipping blank/unparseable lines.
+function parseEvents(eventsText) {
+  const events = [];
+  for (const line of String(eventsText).split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      events.push(JSON.parse(line));
+    } catch {
+      // skip a malformed line
+    }
+  }
+  return events;
+}
+
+// Normalize a value to a strict RFC3339/ISO timestamp, or undefined. aivo deserializes
+// timestamps as a strict `DateTime<Utc>`, so a malformed value would reject the *whole*
+// payload — we only emit one that round-trips through Date.
+function normalizeTimestamp(v) {
+  if (!v) return undefined;
+  const ms = Date.parse(v);
+  if (!Number.isFinite(ms)) return undefined;
+  return new Date(ms).toISOString();
+}
+
+// Flatten a copilot tool result into SharePayload's `output` string. Results are
+// usually `{content, detailedContent}`, sometimes a bare string or richer object.
+function toolResultOutput(result) {
+  if (result == null) return '';
+  if (typeof result === 'string') return result;
+  if (typeof result.content === 'string') return result.content;
+  if (typeof result.detailedContent === 'string') return result.detailedContent;
+  try {
+    return JSON.stringify(result);
+  } catch {
+    return String(result);
+  }
+}
+
+// Transcode copilot events into SharePayload messages, in order: user/assistant text +
+// assistant reasoning, each tool call as an assistant `tool_call` block, each
+// completion as a `role:"tool"` message. Accepts decoded events or raw text. (undefined
+// fields drop out of JSON, matching aivo's `skip_serializing_if` optionals.)
+function eventsToShareMessages(input) {
+  const events = typeof input === 'string' ? parseEvents(input) : input;
+  const messages = [];
+  for (const e of events) {
+    const data = e.data || {};
+    const timestamp = normalizeTimestamp(e.timestamp);
+    if (e.type === 'user.message') {
+      const text = typeof data.content === 'string' ? data.content.trim() : '';
+      if (!text) continue;
+      messages.push({ role: 'user', timestamp, content: [{ type: 'text', text }] });
+    } else if (e.type === 'assistant.message') {
+      const content = [];
+      const text = typeof data.content === 'string' ? data.content.trim() : '';
+      if (text) content.push({ type: 'text', text });
+      for (const r of Array.isArray(data.toolRequests) ? data.toolRequests : []) {
+        if (!r || typeof r !== 'object') continue;
+        content.push({
+          type: 'tool_call',
+          id: r.toolCallId,
+          name: typeof r.name === 'string' && r.name ? r.name : 'tool',
+          arguments: r.arguments == null ? {} : r.arguments,
+        });
+      }
+      const reasoning =
+        typeof data.reasoningText === 'string' && data.reasoningText.trim()
+          ? data.reasoningText
+          : undefined;
+      if (!content.length && !reasoning) continue;
+      messages.push({ role: 'assistant', timestamp, reasoning, content });
+    } else if (e.type === 'tool.execution_complete') {
+      const ok = data.success !== false;
+      const output = toolResultOutput(data.result);
+      messages.push({
+        role: 'tool',
+        timestamp,
+        content: [
+          {
+            type: 'tool_result',
+            id: data.toolCallId,
+            ok,
+            output,
+            error: ok ? undefined : output || 'tool failed',
+          },
+        ],
+      });
+    }
+  }
+  return messages;
+}
+
+// Best-effort model id from copilot's own events (aivo overrides it anyway). Accepts
+// decoded events or raw text; last writer wins.
+function detectModel(input) {
+  const events = typeof input === 'string' ? parseEvents(input) : input;
+  let model;
+  for (const e of events) {
+    const data = e.data || {};
+    if (e.type === 'session.model_change' && typeof data.newModel === 'string') {
+      model = data.newModel;
+    } else if (e.type === 'tool.execution_complete' && typeof data.model === 'string') {
+      model = data.model;
+    }
+  }
+  return model;
+}
+
+// Parse the export subcommand's flags: `--cwd <dir>` and `--ts <rfc3339>` (aivo passes
+// the run's cwd + start time). Tolerates `--flag=value` too.
+function parseExportArgs(argv) {
+  const opts = { cwd: undefined, ts: undefined };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--cwd') opts.cwd = argv[++i];
+    else if (a.startsWith('--cwd=')) opts.cwd = a.slice('--cwd='.length);
+    else if (a === '--ts') opts.ts = argv[++i];
+    else if (a.startsWith('--ts=')) opts.ts = a.slice('--ts='.length);
+  }
+  return opts;
+}
+
+// Find the copilot session for a run, given its cwd + start time. Prefers a canonical-
+// cwd match, then the github/cli client, then the session whose mtime is closest to the
+// run timestamp — degrading gracefully if cwd encoding differs.
+function findSessionForRun(stateDir, runCwd, runTsMs) {
+  let entries;
+  try {
+    entries = fs.readdirSync(stateDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const found = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const dir = path.join(stateDir, ent.name);
+    if (!fs.existsSync(path.join(dir, 'events.jsonl'))) continue;
+    let ws;
+    try {
+      ws = parseWorkspace(fs.readFileSync(path.join(dir, 'workspace.yaml'), 'utf8'));
+    } catch {
+      continue;
+    }
+    const updated = Date.parse(ws.updated_at || ws.created_at || '');
+    found.push({ dir, ws, updated: Number.isFinite(updated) ? updated : 0 });
+  }
+  if (!found.length) return null;
+  const wantCwd = canonicalPath(runCwd);
+  const cwdMatch = (f) => (f.ws.cwd && canonicalPath(f.ws.cwd) === wantCwd ? 1 : 0);
+  const cliMatch = (f) => (f.ws.client_name === 'github/cli' ? 1 : 0);
+  const proximity = (f) => (Number.isFinite(runTsMs) ? Math.abs(f.updated - runTsMs) : 0);
+  found.sort(
+    (a, b) => cwdMatch(b) - cwdMatch(a) || cliMatch(b) - cliMatch(a) || proximity(a) - proximity(b),
+  );
+  return found[0];
+}
+
+// Assemble one SharePayload — aivo's portable share schema. `project`/`meta` are
+// required objects; optional fields left undefined drop out of the JSON.
+function buildSharePayload({ id, cwd, name, model, createdAt, updatedAt, messages }) {
+  return {
+    schema_version: SHARE_SCHEMA_VERSION,
+    source_cli: SHARE_SOURCE_CLI,
+    session_id: id,
+    project: { root: cwd || undefined, name: name || undefined },
+    model: model || undefined,
+    created_at: normalizeTimestamp(createdAt),
+    updated_at: normalizeTimestamp(updatedAt),
+    messages,
+    meta: {
+      aivo_version: `aivo-copilot/${VERSION}`,
+      redacted: false,
+      live: false,
+      served_at: new Date().toISOString(),
+    },
+  };
+}
+
+// Resolve the run's copilot session and transcode it into a SharePayload object, or
+// null when there's no matching session / nothing to share.
+function exportTranscriptPayload(argv, env) {
+  const opts = parseExportArgs(argv);
+  const runCwd = opts.cwd || process.cwd();
+  const runTsMs = opts.ts ? Date.parse(opts.ts) : NaN;
+  const session = findSessionForRun(path.join(copilotHome(env), 'session-state'), runCwd, runTsMs);
+  if (!session) return null;
+  const events = parseEvents(fs.readFileSync(path.join(session.dir, 'events.jsonl'), 'utf8'));
+  const messages = eventsToShareMessages(events);
+  if (!messages.length) return null;
+  const id = session.ws.id || path.basename(session.dir);
+  const cwd = canonicalPath(session.ws.cwd || runCwd);
+  return buildSharePayload({
+    id,
+    cwd,
+    name: session.ws.name || (cwd ? path.basename(cwd) : undefined),
+    model: detectModel(events),
+    createdAt: session.ws.created_at,
+    updatedAt: session.ws.updated_at,
+    messages,
+  });
+}
+
+// `aivo-copilot --aivo-export-transcript --cwd <cwd> --ts <ts>`: print one SharePayload
+// JSON for the run, or exit non-zero so aivo reports a clean share error. Standalone —
+// no endpoint/network.
+//
+// Sets process.exitCode and returns rather than calling process.exit(): aivo reads our
+// stdout over a pipe, where Node's writes are async — process.exit() can truncate a
+// large payload before it flushes, so we let the event loop drain it.
+function exportTranscript(argv) {
+  let payload;
+  try {
+    payload = exportTranscriptPayload(argv, process.env);
+  } catch {
+    // best-effort — fall through to the share-error path below
+  }
+  if (!payload) {
+    process.stderr.write('aivo-copilot: no copilot transcript found for this run\n');
+    process.exitCode = 1;
+    return;
+  }
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+  process.exitCode = 0;
+}
+
+// --- arg parsing --------------------------------------------------------------
+
+// aivo owns key/model selection (it resolves -k/-m and strips them before us), so we
+// parse only our own meta flags; everything else — the prompt and copilot's flags —
+// passes straight through to copilot.
+function parseArgs(argv) {
+  const opts = { help: false, printConfig: false, passthrough: [] };
+  for (const arg of argv) {
+    if (arg === '--aivo-print-config') opts.printConfig = true;
+    // `--help`/`-h` shows THIS plugin's help; run `copilot --help` for copilot's.
+    else if (arg === '--aivo-help' || arg === '--help' || arg === '-h') opts.help = true;
+    else opts.passthrough.push(arg);
+  }
+  return opts;
+}
+
+// --- manifest -----------------------------------------------------------------
+
+function manifest() {
+  return {
+    name: 'copilot',
+    version: VERSION,
+    protocol: '1',
+    // A coding agent → aivo records the run in `aivo stats` / `aivo logs`.
+    type: 'coding-agent',
+    description: 'Run GitHub Copilot CLI on aivo-managed keys, models and endpoints (BYOK).',
+    roles: ['subcommand'],
+    // Our `--help` is self-contained and aivo-aware, so aivo skips its help banner.
+    documents_aivo_flags: true,
+    // `endpoint`: the routed loopback gateway (aivo's one key handoff). `spawn`: we
+    // launch `copilot`. We deliberately do NOT declare `stats`: copilot keeps no
+    // per-token usage of its own, and aivo *prefers* a plugin's stats over its own
+    // endpoint accounting — so declaring it would shadow aivo's real counts with zeros.
+    capabilities: ['endpoint', 'spawn'],
+    homepage: HOMEPAGE,
+    // copilot's session format isn't one aivo's readers parse, so we use native export
+    // (see the share section above): `aivo share <run>` calls us with
+    // `--aivo-export-transcript` and we emit our own SharePayload.
+    transcripts: { format: 'native' },
+    // We wrap the `copilot` binary; let aivo offer to install it at plugin-install time.
+    requires: [{ bin: 'copilot', install: 'npm install -g @github/copilot' }],
+  };
+}
+
+function printManifest() {
+  process.stdout.write(`${JSON.stringify(manifest())}\n`);
+}
+
+// --- help ---------------------------------------------------------------------
+
+// Our own concise, aivo-aware help. `documents_aivo_flags: true` means this must cover
+// the flags aivo intercepts (-k/-m/--debug/--dry-run) — it resolves and strips them
+// before copilot. Answered standalone: no endpoint, no model, no network.
+function helpText() {
+  return `aivo copilot — run GitHub Copilot CLI on your active aivo key (BYOK, no GitHub sign-in)
+
+Usage:
+  aivo copilot [copilot args…]   Launch copilot; extra flags pass through to copilot
+  aivo copilot -k <id>           Pick the key   (bare -k → picker)
+  aivo copilot -m <id>           Pick the model (bare -m → picker)
+  aivo copilot --debug           Log routing + endpoint requests to AIVO_DEBUG_LOG
+  aivo copilot --dry-run         Preview the resolved key/model/endpoint + env, then exit (no launch)
+  aivo copilot doctor            Diagnose copilot + the resolved upstream
+  aivo copilot install           Install the copilot binary
+
+-k/-m/--debug/--dry-run are aivo's own flags (resolved and stripped before copilot reaches it).
+Run \`copilot --help\` for copilot's own flags · \`--aivo-print-config\` previews the BYOK env we hand copilot.
+Note: copilot's -p/--prompt mode needs --allow-all-tools (a copilot flag).
+`;
+}
+
+function printHelp() {
+  process.stdout.write(helpText());
+}
+
+// --- subcommands --------------------------------------------------------------
+
+function doctor() {
+  let ok = true;
+  process.stdout.write('aivo-copilot doctor\n\n');
+
+  const copilotBin = resolveCopilotBin();
+  if (copilotBin) {
+    const v = runCapture(copilotBin, ['--version']);
+    const raw = (v.stdout.trim() || v.stderr.trim()).split('\n')[0].trim() || 'version?';
+    process.stdout.write(`✓ copilot: ${copilotBin} (${raw})\n`);
+  } else {
+    ok = false;
+    process.stdout.write('✗ copilot: not found on PATH (run: aivo copilot install)\n');
+  }
+
+  const aivoBin = nonemptyEnv(process.env, 'AIVO_BIN') || 'aivo';
+  const av = runCapture(aivoBin, ['--version']);
+  if (av.error) {
+    // Not fatal when aivo injects the handoff directly (no subprocess needed).
+    process.stdout.write('· aivo: not found on PATH (fine if launched via `aivo copilot`)\n');
+  } else {
+    const s = stripAnsi(av.stdout).trim();
+    process.stdout.write(`✓ aivo: ${s || 'found'}\n`);
+  }
+
+  try {
+    const conn = resolveConnection();
+    process.stdout.write('✓ upstream: aivo endpoint (routed; usage counted)\n');
+    process.stdout.write(`  base URL: ${conn.baseUrl}\n`);
+    process.stdout.write(
+      `  model:    ${conn.model || '(none selected — aivo will prompt, or pass -m <id>)'}\n`,
+    );
+    const limits = [
+      conn.contextWindow && `context ${conn.contextWindow}`,
+      conn.maxOutputTokens && `output ${conn.maxOutputTokens}`,
+    ].filter(Boolean);
+    process.stdout.write(
+      `  limits:   ${
+        limits.length
+          ? `${limits.join(' / ')} tokens (from aivo)`
+          : '(aivo doesn’t know this model’s limits — plugin defaults apply)'
+      }\n`,
+    );
+  } catch (e) {
+    ok = false;
+    process.stdout.write(`✗ upstream: ${e.message}\n`);
+  }
+
+  process.stdout.write(`\n${ok ? 'All good.' : 'Problems found.'}\n`);
+  return ok ? 0 : 1;
+}
+
+function install() {
+  process.stdout.write('Installing GitHub Copilot CLI (@github/copilot)…\n');
+  const npmCmd = isWindows ? 'npm.cmd' : 'npm';
+  const result = spawnSync(npmCmd, ['install', '-g', '@github/copilot'], { stdio: 'inherit' });
+  if (result.error) {
+    process.stderr.write(`aivo-copilot: could not run npm: ${result.error.message}\n`);
+    return 1;
+  }
+  return typeof result.status === 'number' ? result.status : 1;
+}
+
+function printConfigPreview(conn) {
+  // Preview exactly what launch would hand copilot — same mapping, same env.
+  const env = buildChildEnv(process.env, conn);
+  // Where each budget came from: a user-exported var wins, then aivo, then default.
+  const limitSource = (name, aivoKnows) =>
+    nonemptyEnv(process.env, name) ? 'yours' : aivoKnows ? 'from aivo' : 'default';
+  const promptSrc = limitSource('COPILOT_PROVIDER_MAX_PROMPT_TOKENS', conn.contextWindow);
+  const outputSrc = limitSource('COPILOT_PROVIDER_MAX_OUTPUT_TOKENS', conn.maxOutputTokens);
+  const bin = resolveCopilotBin() || '(copilot not found on PATH)';
+  process.stdout.write(
+    [
+      'aivo-copilot — BYOK config preview (nothing launched)',
+      '',
+      'Source:    aivo endpoint (routed; usage counted)',
+      `Base URL:  ${conn.baseUrl}`,
+      `Provider:  ${env.COPILOT_PROVIDER_TYPE}  (wire API: ${env.COPILOT_PROVIDER_WIRE_API})`,
+      `Model:     ${conn.model}`,
+      `Limits:    prompt ${env.COPILOT_PROVIDER_MAX_PROMPT_TOKENS} (${promptSrc}) / ` +
+        `output ${env.COPILOT_PROVIDER_MAX_OUTPUT_TOKENS} (${outputSrc}) tokens`,
+      'Auth:      COPILOT_PROVIDER_BEARER_TOKEN (per-launch bearer; secret stays in aivo)',
+      `copilot:   ${bin}`,
+      '',
+      'Environment handed to copilot:',
+      `  COPILOT_PROVIDER_BASE_URL=${env.COPILOT_PROVIDER_BASE_URL}`,
+      `  COPILOT_PROVIDER_TYPE=${env.COPILOT_PROVIDER_TYPE}`,
+      `  COPILOT_PROVIDER_WIRE_API=${env.COPILOT_PROVIDER_WIRE_API}`,
+      `  COPILOT_PROVIDER_MAX_PROMPT_TOKENS=${env.COPILOT_PROVIDER_MAX_PROMPT_TOKENS}`,
+      `  COPILOT_PROVIDER_MAX_OUTPUT_TOKENS=${env.COPILOT_PROVIDER_MAX_OUTPUT_TOKENS}`,
+      '  COPILOT_PROVIDER_BEARER_TOKEN=<redacted>',
+      '  COPILOT_PROVIDER_API_KEY=<redacted>',
+      `  COPILOT_MODEL=${env.COPILOT_MODEL}`,
+      '',
+    ].join('\n'),
+  );
+}
+
+// --- bridge + main ------------------------------------------------------------
+
+function bridge(argv) {
+  const opts = parseArgs(argv);
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
+  const conn = resolveConnection();
+  if (!conn.model) {
+    throw new UserError(
+      'no model resolved. Select one in aivo — `aivo copilot -m <id>`, or it will ' +
+        'prompt you — then re-run. See: aivo copilot --aivo-help',
+    );
+  }
+
+  if (opts.printConfig) {
+    printConfigPreview(conn);
+    return;
+  }
+
+  const copilotBin = resolveCopilotBin();
+  if (!copilotBin) {
+    throw new UserError(
+      '`copilot` not found on PATH. Install it with:\n  npm install -g @github/copilot\n' +
+        '(or run: aivo copilot install)',
+    );
+  }
+  launchCopilot(copilotBin, opts.passthrough, buildChildEnv(process.env, conn));
+}
+
+function main(argv) {
+  switch (argv[0]) {
+    case '--aivo-manifest':
+      printManifest();
+      return;
+    case '--aivo-export-transcript':
+      exportTranscript(argv.slice(1));
+      return;
+    case '--aivo-help':
+    case 'help':
+      printHelp();
+      return;
+    case 'doctor':
+      process.exit(doctor());
+      return;
+    case 'install':
+      process.exit(install());
+      return;
+    default:
+      break;
+  }
+  try {
+    bridge(argv);
+  } catch (e) {
+    if (e instanceof UserError) die(e.message, 1);
+    throw e;
+  }
+}
+
+if (require.main === module) {
+  main(process.argv.slice(2));
+}
+
+module.exports = {
+  VERSION,
+  PROVIDER_TYPE,
+  DEFAULT_WIRE_API,
+  DEFAULT_MAX_PROMPT_TOKENS,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  manifest,
+  helpText,
+  parseArgs,
+  resolveConnection,
+  buildChildEnv,
+  promptBudgetFromWindow,
+  findOnPath,
+  resolveCopilotBin,
+  stripAnsi,
+  nonemptyEnv,
+  positiveIntEnv,
+  // native transcript export (aivo share)
+  parseWorkspace,
+  parseEvents,
+  normalizeTimestamp,
+  toolResultOutput,
+  eventsToShareMessages,
+  detectModel,
+  parseExportArgs,
+  findSessionForRun,
+  buildSharePayload,
+  exportTranscriptPayload,
+};
