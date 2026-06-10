@@ -10,9 +10,6 @@ An [aivo](https://github.com/yuanchuan/aivo) plugin that runs the
 aivo plugins install github:yuanchuan/aivo-copilot
 ```
 
-Needs the `copilot` binary (`npm install -g @github/copilot`) — aivo offers to
-install it for you if it's missing.
-
 ## Usage
 
 ```
